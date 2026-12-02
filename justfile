@@ -169,3 +169,7 @@ browser-setup:
 # Verify the web UI against retained history with headless Chromium.
 browser-check *args:
     uv run --locked --group browser python scripts/browser_check.py "$@"
+
+# Regenerate README and architecture SVGs from Archify source specs.
+readme-diagrams:
+    ./scripts/build-readme-diagrams.sh

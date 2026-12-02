@@ -3,3 +3,8 @@
 __pycache__/
 *.pyc
 /dist/
+assets/readme/source/*.finalize*.json
+assets/readme/source/*.delivery.json
+assets/architecture/source/*.finalize*.json
+assets/architecture/source/*.delivery.json
+.archify/

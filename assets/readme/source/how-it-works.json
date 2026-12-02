@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "cubrid-tc-chronicle Architecture",
+    "output": "how-it-works.html",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/vimkim/cubrid-tc-chronicle.git",
+      "revision": "82c4bc6c3facfeedc6d14d91cd43431cde5264e3",
+      "provider": "github",
+      "link_mode": "web"
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "upstream",
+      "type": "cloud",
+      "label": "Upstream CI Sources",
+      "sublabel": "gha-ci API & TCC_STORE_URL",
+      "tag": "CUBRID/cubrid",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 57, "end_line": 162, "label": "GitHub API client" },
+        { "path": "src/chronicle/collection.py", "line": 165, "end_line": 197, "label": "ResultStore HTTP" }
+      ]
+    },
+    {
+      "id": "collector",
+      "type": "backend",
+      "label": "Collector & Timer",
+      "sublabel": "sync-data · systemd hourly",
+      "tag": "writer.lock",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 200, "end_line": 612, "label": "Collector" },
+        { "path": "systemd/cubrid-tcc-sync.timer", "line": 1, "end_line": 10, "label": "Hourly timer" },
+        { "path": "systemd/cubrid-tcc-sync.service", "line": 1, "end_line": 9, "label": "Oneshot service" }
+      ]
+    },
+    {
+      "id": "parser",
+      "type": "backend",
+      "label": "Parser v4 & Provenance",
+      "sublabel": "summary_info · JUnit · PR meta",
+      "tag": "pure parse",
+      "sources": [
+        { "path": "src/chronicle/parsing.py", "line": 68, "end_line": 350, "label": "parse()" },
+        { "path": "src/chronicle/provenance.py", "line": 6, "end_line": 39, "label": "run_pull_request()" }
+      ]
+    },
+    {
+      "id": "archive",
+      "type": "database",
+      "label": "Gzip Object Archive",
+      "sublabel": "objects/<sha>.gz",
+      "tag": "SHA-256",
+      "sources": [
+        { "path": "src/chronicle/storage.py", "line": 38, "end_line": 74, "label": "Archive" }
+      ]
+    },
+    {
+      "id": "sqlite",
+      "type": "database",
+      "label": "SQLite WAL Index",
+      "sublabel": "history.sqlite3 · Layout v5",
+      "tag": "atomic ingest",
+      "sources": [
+        { "path": "src/chronicle/storage.py", "line": 77, "end_line": 150, "label": "Schema & Layout v5" },
+        { "path": "src/chronicle/storage.py", "line": 369, "end_line": 503, "label": "Index.ingest()" }
+      ]
+    },
+    {
+      "id": "query",
+      "type": "backend",
+      "label": "Offline Query Engine",
+      "sublabel": "status · history · failures",
+      "tag": "read-only WAL",
+      "sources": [
+        { "path": "src/chronicle/query.py", "line": 138, "end_line": 1179, "label": "Queries" },
+        { "path": "src/chronicle/status.py", "line": 123, "end_line": 174, "label": "assess()" }
+      ]
+    },
+    {
+      "id": "cli",
+      "type": "external",
+      "label": "CLI & cubrid-tcr",
+      "sublabel": "cubrid-tcc --json · exit 0/2/3",
+      "tag": "stdout JSON",
+      "sources": [
+        { "path": "src/chronicle/cli.py", "line": 679, "end_line": 934, "label": "CLI main()" }
+      ]
+    },
+    {
+      "id": "webui",
+      "type": "frontend",
+      "label": "Read-Only Web UI",
+      "sublabel": "serve · token cookie · /api/*",
+      "tag": "LAN / VPN",
+      "sources": [
+        { "path": "src/chronicle/web.py", "line": 27, "end_line": 271, "label": "HTTP server" },
+        { "path": "src/chronicle/network.py", "line": 8, "end_line": 59, "label": "iproute2 hosts" }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Local Evidence Store (0700 / 0600)",
+      "wraps": ["archive", "sqlite"]
+    }
+  ],
+  "connections": [
+    { "id": "c-upstream-collector", "from": "upstream", "to": "collector", "label": "poll & fetch", "variant": "emphasis" },
+    { "id": "c-collector-parser", "from": "collector", "to": "parser", "label": "raw Bundle", "variant": "emphasis" },
+    { "id": "c-collector-archive", "from": "collector", "to": "archive", "label": "SHA-256 .gz" },
+    { "id": "c-collector-sqlite", "from": "collector", "to": "sqlite", "label": "run metadata" },
+    { "id": "c-parser-sqlite", "from": "parser", "to": "sqlite", "label": "observations", "variant": "emphasis" },
+    { "id": "c-archive-query", "from": "archive", "to": "query", "label": "verify bytes" },
+    { "id": "c-sqlite-query", "from": "sqlite", "to": "query", "label": "WAL snapshot", "variant": "emphasis" },
+    { "id": "c-query-cli", "from": "query", "to": "cli", "label": "JSON / text", "variant": "emphasis" },
+    { "id": "c-query-webui", "from": "query", "to": "webui", "label": "read-only API" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Independent Collection",
+      "items": [
+        "Reads GitHub Actions (gh api) and TCC_STORE_URL directly; does not ingest cubrid-ci bundles",
+        "Holds writer.lock (fcntl.flock) for writes; skips unchanged completed runs"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Immutable Evidence & WAL Index",
+      "items": [
+        "Parser v4 handles sql/medium summary_info and shell JUnit XML without executing shell code",
+        "Stores raw bytes in content-addressed objects/*.gz and publishes outcomes atomically in SQLite WAL v5"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "Offline Consumers",
+      "items": [
+        "CLI answers status, history, failures, and coverage offline; cubrid-tcr consumes JSON via subprocess",
+        "Web UI uses stdlib ThreadingHTTPServer, iproute2 Host checks, token-to-cookie auth, and CSP"
+      ]
+    }
+  ]
+}

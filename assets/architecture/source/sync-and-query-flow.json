@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "cubrid-tc-chronicle Sync and Query Lineage",
+    "output": "sync-and-query-flow.html",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/vimkim/cubrid-tc-chronicle.git",
+      "revision": "82c4bc6c3facfeedc6d14d91cd43431cde5264e3",
+      "provider": "github",
+      "link_mode": "web"
+    }
+  },
+  "stages": [
+    { "label": "Discover" },
+    { "label": "Fetch" },
+    { "label": "Parse" },
+    { "label": "Store" },
+    { "label": "Query" }
+  ],
+  "nodes": [
+    {
+      "id": "gh_runs",
+      "type": "cloud",
+      "label": "GitHub gha-ci",
+      "sublabel": "binary-split <1k",
+      "stage": 0,
+      "row": 0,
+      "tag": "API",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 127, "end_line": 162, "label": "discover()" }
+      ]
+    },
+    {
+      "id": "store_src",
+      "type": "cloud",
+      "label": "Result Store",
+      "sublabel": "TCC_STORE_URL",
+      "stage": 0,
+      "row": 1,
+      "tag": "HTTP",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 165, "end_line": 197, "label": "ResultStore.fetch()" }
+      ]
+    },
+    {
+      "id": "skip_queue",
+      "type": "backend",
+      "label": "Skip & Revisit",
+      "sublabel": "502 fallback · queue",
+      "stage": 1,
+      "row": 0,
+      "tag": "48h settle",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 98, "end_line": 125, "label": "502 page shrink" },
+        { "path": "src/chronicle/collection.py", "line": 301, "end_line": 342, "label": "_can_skip_discovered()" }
+      ]
+    },
+    {
+      "id": "shard_fetch",
+      "type": "backend",
+      "label": "6-Thread Fetch",
+      "sublabel": "double-fetch check",
+      "stage": 1,
+      "row": 1,
+      "tag": "<=16 MiB",
+      "sources": [
+        { "path": "src/chronicle/collection.py", "line": 421, "end_line": 503, "label": "shard double-fetch" }
+      ]
+    },
+    {
+      "id": "pr_meta",
+      "type": "backend",
+      "label": "PR Provenance",
+      "sublabel": "title & pull_requests",
+      "stage": 2,
+      "row": 0,
+      "tag": "run meta",
+      "sources": [
+        { "path": "src/chronicle/provenance.py", "line": 6, "end_line": 39, "label": "run_pull_request()" },
+        { "path": "src/chronicle/collection.py", "line": 225, "end_line": 263, "label": "_enrich_pr()" }
+      ]
+    },
+    {
+      "id": "parser_v4",
+      "type": "backend",
+      "label": "Pure Parser v4",
+      "sublabel": "summary_info · XML",
+      "stage": 2,
+      "row": 1,
+      "tag": "no exec",
+      "sources": [
+        { "path": "src/chronicle/parsing.py", "line": 68, "end_line": 350, "label": "parse()" },
+        { "path": "src/chronicle/models.py", "line": 7, "end_line": 28, "label": "PARSER_VERSION = 4" }
+      ]
+    },
+    {
+      "id": "partial_idx",
+      "type": "database",
+      "label": "Partial Indexes",
+      "sublabel": "observation_failures",
+      "stage": 3,
+      "row": 0,
+      "tag": "run_queue",
+      "sources": [
+        { "path": "src/chronicle/storage.py", "line": 144, "end_line": 149, "label": "run_queue & run_revisit" },
+        { "path": "src/chronicle/storage.py", "line": 217, "end_line": 220, "label": "observation_failures" }
+      ]
+    },
+    {
+      "id": "wal_index",
+      "type": "database",
+      "label": "SQLite WAL v5",
+      "sublabel": "run_summary · shard",
+      "stage": 3,
+      "row": 1,
+      "tag": "atomic",
+      "sources": [
+        { "path": "src/chronicle/storage.py", "line": 126, "end_line": 150, "label": "_LAYOUT v5" },
+        { "path": "src/chronicle/storage.py", "line": 369, "end_line": 503, "label": "Index.ingest()" }
+      ]
+    },
+    {
+      "id": "gz_archive",
+      "type": "database",
+      "label": "Gzip Archive",
+      "sublabel": "objects/<sha>.gz",
+      "stage": 3,
+      "row": 2,
+      "tag": "SHA-256",
+      "sources": [
+        { "path": "src/chronicle/storage.py", "line": 38, "end_line": 74, "label": "Archive.put/read" }
+      ]
+    },
+    {
+      "id": "fast_failures",
+      "type": "backend",
+      "label": "Fast Failures",
+      "sublabel": "INDEXED BY partial",
+      "stage": 4,
+      "row": 0,
+      "tag": "ms query",
+      "sources": [
+        { "path": "src/chronicle/query.py", "line": 977, "end_line": 1179, "label": "Queries.failures()" }
+      ]
+    },
+    {
+      "id": "status_history",
+      "type": "backend",
+      "label": "Status & History",
+      "sublabel": "flaky · merge-base",
+      "stage": 4,
+      "row": 1,
+      "tag": "CLI --json",
+      "sources": [
+        { "path": "src/chronicle/query.py", "line": 554, "end_line": 975, "label": "history & status" },
+        { "path": "src/chronicle/status.py", "line": 62, "end_line": 174, "label": "assess & _flakiness" }
+      ]
+    },
+    {
+      "id": "web_api",
+      "type": "frontend",
+      "label": "Web UI /api/*",
+      "sublabel": "token cookie · CSP",
+      "stage": 4,
+      "row": 2,
+      "tag": "read-only",
+      "sources": [
+        { "path": "src/chronicle/web.py", "line": 141, "end_line": 238, "label": "/api/* handlers" }
+      ]
+    }
+  ],
+  "flows": [
+    { "id": "f-gh-skip", "from": "gh_runs", "to": "skip_queue", "label": "run windows", "classification": "discovery", "variant": "emphasis" },
+    { "id": "f-skip-fetch", "from": "skip_queue", "to": "shard_fetch", "label": "due run_ids", "classification": "queued work", "variant": "emphasis" },
+    { "id": "f-store-fetch", "from": "store_src", "to": "shard_fetch", "label": "shard files", "classification": "HTTP fetch", "variant": "emphasis" },
+    { "id": "f-skip-pr", "from": "skip_queue", "to": "pr_meta", "label": "run & PR JSON", "classification": "provenance", "variant": "default" },
+    { "id": "f-fetch-parse", "from": "shard_fetch", "to": "parser_v4", "label": "Bundle bytes", "classification": "in-memory", "variant": "emphasis" },
+    { "id": "f-pr-wal", "from": "pr_meta", "to": "wal_index", "label": "run_summary", "classification": "run columns", "variant": "default" },
+    { "id": "f-parse-wal", "from": "parser_v4", "to": "wal_index", "label": "ParsedExecution", "classification": "atomic WAL", "variant": "emphasis" },
+    { "id": "f-parse-gz", "from": "parser_v4", "to": "gz_archive", "label": "raw blobs", "classification": "SHA-256", "variant": "default" },
+    { "id": "f-wal-idx", "from": "wal_index", "to": "partial_idx", "label": "FAIL/ERROR rows", "classification": "partial index", "variant": "default" },
+    { "id": "f-wal-status", "from": "wal_index", "to": "status_history", "label": "WAL snapshot", "classification": "read-only", "variant": "emphasis" },
+    { "id": "f-gz-web", "from": "gz_archive", "to": "web_api", "label": "/api/evidence", "classification": "verified bytes", "variant": "default" },
+    { "id": "f-wal-web", "from": "wal_index", "to": "web_api", "label": "/api/* JSON", "classification": "read-only", "variant": "default" },
+    { "id": "f-idx-fail", "from": "partial_idx", "to": "fast_failures", "label": "partial scan", "classification": "INDEXED BY", "variant": "emphasis" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Bounded Discovery & Fetch",
+      "items": [
+        "Binary-splits UTC intervals before GitHub's 1,000-run cap; shrinks jobs pages 100 -> 50 -> 25 on HTTP 502",
+        "Double-fetches shard artifacts with 6 threads to flag mid-collection mutation (changed_during_fetch)"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Parser v4 & Layout v5 Store",
+      "items": [
+        "Normalizes runner paths, blocks XML DTD/entities, and preserves missing verdicts as coverage gaps",
+        "Retires settled completed runs after 48h (REVISIT_SETTLED) and keeps raw bytes in objects/<sha>.gz"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "Offline Read-Only Queries",
+      "items": [
+        "status separates latest verdict, 7-field flakiness, and freshness; history checks git merge-base",
+        "failures forces INDEXED BY observation_failures for millisecond cross-run queries"
+      ]
+    }
+  ]
+}
