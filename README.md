@@ -144,7 +144,9 @@ just timer-logs
 - 커스텀 인덱스 경로나 저장소 URL, GitHub CLI 설정을 쓰려면 `${XDG_CONFIG_HOME:-$HOME/.config}/cubrid-tc-chronicle/sync.env` 파일에 `NAME=value` 형식으로 지정하세요.
   - `TCC_DATA_DIR`: 로컬 인덱스 경로 (기본값: `${XDG_DATA_HOME:-$HOME/.local/share}/cubrid-tc-chronicle`)
   - `TCC_STORE_URL`: 사내 결과 저장소 URL (`sync-data` 시 필수 — `--store`, 환경변수 또는 `sync.env`로 설정)
+  - `TCC_SYNC_HOST`: 지정한 호스트명(예: `dev2`)에서만 `sync-data` 실행을 허용하는 보호장치 (미일치 시 네트워크 호출 없이 종료 `0`으로 스킵)
   - `GH_CONFIG_DIR`: `gh` 인증 설정 디렉토리
+- `cubrid-tcc-sync.service`는 `--if-locked-skip`을 전달해 이미 실행 중인 writer가 있으면 중복 수집하지 않고 종료 `0`으로 건너뜁니다.
 - SSH 로그아웃 후에도 타이머가 계속 돌려면 계정에 systemd linger(`loginctl enable-linger $USER`)가 활성화되어 있어야 합니다.
 - 중지하려면 `systemctl --user disable --now cubrid-tcc-sync.timer`를 실행하세요.
 
@@ -161,7 +163,7 @@ just timer-logs
 | **모호한 TC 이름 찾기** | `cubrid-tcc find <TERM>` | 티켓 번호, 파일명, 경로 조각(대소문자 무시)으로 후보 경로·스위트·variant 탐색 (`--suite`, `--variant`, `--coverage compact\|full`) |
 | **전체 실패 이력·커밋 추적** | `cubrid-tcc history <CASE>` | 기간 제한 없이 전체 보존 이력과 선행 실패 비교 (`--commits` 커밋별 그룹화, `--runs`, `--outcome`, `--ancestor-of <SHA> --engine-repository <DIR>`) |
 | **특정 런/스냅샷 실패 해부** | `cubrid-tcc explain` | `--case`와 `--run <ID>` 또는 `--execution <ID>`로 특정 실패 건과 그 이전 실패를 오프라인 비교 (`--ordinal`로 동일 스냅샷 내 중복 건 구분) |
-| **CI 데이터 수집** | `cubrid-tcc sync-data` | 기본 최근 24시간 런 수집 (`--run`, `--since`/`--until`, `--missing` 미수집 큐 우선 처리, `--pr-metadata-only`, `--suite`, `--request-budget`, `--revisit-limit`) |
+| **CI 데이터 수집** | `cubrid-tcc sync-data` | 기본 최근 24시간 런 수집(이미 완료·무변경 런은 자동 스킵, `--force`로 강제 재수집; `--run`, `--since`/`--until`, `--missing`, `--pr-metadata-only`, `--suite`, `--request-budget`, `--revisit-limit`, `--if-locked-skip`, `--only-host`) |
 | **수집 공백·누락 점검** | `cubrid-tcc coverage` | 발견(discovery) 누락, 미수집 런/샤드, 부분 스냅샷, 미해결 리비전/attempt 현황 확인 (`--since`, `--until`, `--suite`) |
 | **보존 원본 파일 열람** | `cubrid-tcc evidence` | `--execution <ID>`의 보존 파일 목록 JSON 출력, `--file <NAME>` 지정 시 SHA-256 해시 검증 후 원본 바이트 출력 |
 | **오프라인 재파싱·마이그레이션** | `cubrid-tcc reparse` / `migrate` | `reparse`: 네트워크 없이 해시 검증 후 현재 파서(v2)로 인덱스 재구축 / `migrate`: 구버전 인덱스에 `run_summary`·`run_shard` 등 쿼리 컬럼 백필 |

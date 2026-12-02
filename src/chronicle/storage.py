@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .models import Bundle, ParsedExecution, shard_job, testcase_repository
@@ -19,7 +19,12 @@ from .provenance import run_pull_request
 # schema_version stays 1: the layout tables below are additive, so Chronicle
 # builds that predate them keep opening a migrated index.
 SCHEMA_VERSION = 1
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = 5
+REVISIT_SETTLED = "9999-12-31T23:59:59Z"
+
+
+class WriterLockedError(ValueError):
+    pass
 
 
 def now() -> str:
@@ -141,6 +146,7 @@ CREATE TABLE IF NOT EXISTS run_queue (
     queued_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
     PRIMARY KEY(repository, run_id)
 );
+CREATE INDEX IF NOT EXISTS run_revisit ON run(repository, revisit_at);
 """
 
 
@@ -189,7 +195,7 @@ class Index:
                 fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
                 self._lock.close()
-                raise ValueError("another Chronicle writer is active; retry later") from e
+                raise WriterLockedError("another Chronicle writer is active; retry later") from e
             # New files contain private shell evidence. Existing permissions are preserved.
             if not database.exists():
                 database.touch(mode=0o600)
@@ -210,6 +216,7 @@ class Index:
             # Additive indexes remain compatible with the original schema and CLI.
             self.db.execute("""CREATE INDEX IF NOT EXISTS observation_failures
                 ON observation(testcase_id,execution_id) WHERE outcome IN ('FAIL','ERROR')""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS run_revisit ON run(repository, revisit_at)")
             self.db.commit()
             self.migration = self.migrate()
         else:
@@ -234,7 +241,9 @@ class Index:
         row = self.db.execute("SELECT value FROM meta WHERE key='layout'").fetchone()
         # Layout 3 only added run_queue. Layout 4 rebuilds the summaries, because
         # earlier layouts missed the reusable-workflow "SUITE / shard SUITE NN" jobs.
+        # Layout 5 adds run_revisit and retires settled completed runs from revisits.
         had_summaries = bool(row and int(row[0]) >= 4)
+        had_revisit_retirement = bool(row and int(row[0]) >= 5)
         if row and int(row[0]) >= LAYOUT_VERSION and self._layout_ready():
             self.layout = True
             return {"migrated": False, "layout": int(row[0])}
@@ -267,6 +276,34 @@ class Index:
                 "(SELECT 1 FROM run x WHERE x.repository=d.repository AND x.run_id=r.run_id) "
                 "GROUP BY d.repository,r.run_id"
             ).rowcount
+            retired = 0
+            if not had_revisit_retirement:
+                cutoff = (
+                    (datetime.now(UTC) - timedelta(hours=48))
+                    .isoformat(timespec="seconds")
+                    .replace("+00:00", "Z")
+                )
+                retired = self.db.execute(
+                    "UPDATE run SET revisit_at = ? "
+                    "WHERE revisit_at != ? "
+                    "AND EXISTS ("
+                    "  SELECT 1 FROM run_summary s "
+                    "  WHERE s.repository = run.repository "
+                    "    AND s.run_id = run.run_id "
+                    "    AND s.status = 'completed' "
+                    "    AND s.has_jobs = 1 "
+                    "    AND s.updated_at != '' "
+                    "    AND s.updated_at <= ? "
+                    "    AND run.checked_at > s.updated_at"
+                    ") "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM availability a "
+                    "  WHERE a.repository = run.repository "
+                    "    AND a.run_id = run.run_id "
+                    "    AND a.reason = 'source_unreachable'"
+                    ")",
+                    (REVISIT_SETTLED, REVISIT_SETTLED, cutoff),
+                ).rowcount
             self.db.execute(
                 "INSERT OR REPLACE INTO meta VALUES ('layout', ?)", (str(LAYOUT_VERSION),)
             )
@@ -277,6 +314,7 @@ class Index:
             "runs": runs,
             "discoveries": discoveries,
             "queued_runs": queued,
+            "retired_revisits": retired,
         }
 
     def _write_summary(self, metadata: dict, digest: str):

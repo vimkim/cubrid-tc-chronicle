@@ -64,6 +64,8 @@ cubrid-tcc sync-data --pr-metadata-only --json
 cubrid-tcc sync-data --missing --suite shell --request-budget 300 --json
 ```
 
+Window syncs skip already-indexed completed runs whose `run_attempt` and `updated_at` have not changed (pass `--force` to re-collect); `--if-locked-skip` and `--only-host` / `TCC_SYNC_HOST` skip cleanly (exit `0`) when another writer is active or the host does not match.
+
 Put global `--data-dir` and `--repository` before the subcommand; `--json` works before or after.
 
 ## Supported suites

@@ -12,9 +12,22 @@ from datetime import UTC, datetime, timedelta
 from .models import SHELL_JUNIT, SUITES, Bundle, shard_job
 from .parsing import parse
 from .provenance import run_pull_request
-from .storage import Index, encode, now
+from .storage import REVISIT_SETTLED, Index, encode, now
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
+REVISIT_WINDOW = timedelta(hours=48)
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 class CollectionError(Exception):
@@ -285,6 +298,49 @@ class Collector:
         self.index.availability(self.repository, run_id, suite, relative, reason)
         return data, reason
 
+    def _can_skip_discovered(self, discovered_run: dict) -> bool:
+        if discovered_run.get("status") != "completed":
+            return False
+        updated_at = discovered_run.get("updated_at") or ""
+        if not updated_at:
+            return False
+        run_id = discovered_run["id"]
+        summary = self.index.db.execute(
+            "SELECT status, has_jobs, run_attempt, updated_at "
+            "FROM run_summary WHERE repository=? AND run_id=?",
+            (self.repository, run_id),
+        ).fetchone()
+        if summary is None:
+            return False
+        if (
+            summary["status"] != "completed"
+            or summary["has_jobs"] != 1
+            or summary["run_attempt"] != discovered_run.get("run_attempt", 1)
+            or summary["updated_at"] != updated_at
+        ):
+            return False
+        for suite in self.suites:
+            if self.index.db.execute(
+                "SELECT 1 FROM availability "
+                "WHERE repository=? AND run_id=? AND suite=? AND reason='source_unreachable'",
+                (self.repository, run_id, suite),
+            ).fetchone():
+                return False
+            has_shard = self.index.db.execute(
+                "SELECT 1 FROM run_shard WHERE repository=? AND run_id=? AND suite=?",
+                (self.repository, run_id, suite),
+            ).fetchone()
+            if (
+                has_shard
+                and not self.index.db.execute(
+                    "SELECT 1 FROM execution "
+                    "WHERE repository=? AND run_id=? AND suite=? AND active=1",
+                    (self.repository, run_id, suite),
+                ).fetchone()
+            ):
+                return False
+        return True
+
     def _run(self, run_id):
         self.progress(f"Collecting run {run_id}")
         run = self.github.get(f"repos/{self.repository}/actions/runs/{run_id}")
@@ -302,15 +358,20 @@ class Collector:
         # PR details describe the run association. Its current head is never
         # evidence of the historical engine revision in build.read.
         self._enrich_pr(run)
-        delay = timedelta(minutes=15) if run["status"] != "completed" else timedelta(hours=12)
-        # Completed runs are checked again promptly, then remain in the revisit queue.
         previous = self.index.db.execute(
             "SELECT 1 FROM run WHERE repository=? AND run_id=?", (self.repository, run_id)
         ).fetchone()
-        if not previous:
-            delay = timedelta(minutes=15)
-        run_digest = self.index.record_run(run, timestamp((datetime.now(UTC) + delay).isoformat()))
+        if run["status"] != "completed" or not previous:
+            revisit_at = timestamp((datetime.now(UTC) + timedelta(minutes=15)).isoformat())
+        else:
+            ref_dt = _parse_iso_utc(run.get("updated_at") or run.get("created_at"))
+            if ref_dt is not None and (datetime.now(UTC) - ref_dt) >= REVISIT_WINDOW:
+                revisit_at = REVISIT_SETTLED
+            else:
+                revisit_at = timestamp((datetime.now(UTC) + timedelta(hours=12)).isoformat())
+        run_digest = self.index.record_run(run, revisit_at)
         receipts = []
+        needs_retry = False
         for suite in self.suites:
             suite_jobs = [j for j in jobs if (shard_job(j["name"]) or ("",))[0] == suite]
             if not suite_jobs:
@@ -335,6 +396,7 @@ class Collector:
                 data, reason = self._fetch(run_id, suite, name)
                 if reason == "source_unreachable":
                     unreachable = True
+                    needs_retry = True
                     break
                 if data is not None:
                     common[name] = data
@@ -377,6 +439,8 @@ class Collector:
                         )
                     )
                 stable = all(a == b for a, b in zip(fetched[:-1], checked, strict=True))
+                if not stable:
+                    needs_retry = True
                 files, sources = {}, {}
                 # One retained JUnit name is enough. The other name is not a gap.
                 junit = {f"shard/{shard}/{n}" for n in SHELL_JUNIT}
@@ -437,6 +501,13 @@ class Collector:
                     metadata["push_branch"] = run["head_branch"]
                 parsed = parse(Bundle(run_id, suite, shard, files, metadata, sources))
                 receipts.append(self.index.ingest(parsed))
+        if needs_retry:
+            retry_at = timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
+            with self.index.db:
+                self.index.db.execute(
+                    "UPDATE run SET revisit_at=? WHERE repository=? AND run_id=?",
+                    (retry_at, self.repository, run_id),
+                )
         return receipts
 
     def queued(self, since=None, until=None):
@@ -447,7 +518,16 @@ class Collector:
             (self.repository, since, since, until, until),
         ).fetchall()
 
-    def sync(self, *, run_ids=(), since=None, until=None, revisit_limit=20, missing=False):
+    def sync(
+        self,
+        *,
+        run_ids=(),
+        since=None,
+        until=None,
+        revisit_limit=20,
+        missing=False,
+        force=False,
+    ):
         if self.store is None:
             raise CollectionError(
                 "result store URL is required; pass --store, set TCC_STORE_URL, "
@@ -459,6 +539,7 @@ class Collector:
         if since is not None and until is None:
             until = now()
         runs = list(run_ids)
+        skipped_unchanged = 0
         if since is not None:
             since, until = timestamp(since), timestamp(until, end=True)
             if since > until:
@@ -476,13 +557,21 @@ class Collector:
                 )
                 raise
             self.index.record_discovery(self.repository, since, until, discovered, True)
-            runs.extend(r["id"] for r in discovered)
+            for r in discovered:
+                if not force and self._can_skip_discovered(r):
+                    skipped_unchanged += 1
+                else:
+                    runs.append(r["id"])
         if revisit_limit:
             runs.extend(
                 r[0]
                 for r in self.index.db.execute(
-                    "SELECT run_id FROM run WHERE repository=? AND revisit_at<=? "
-                    "ORDER BY revisit_at LIMIT ?",
+                    "SELECT r.run_id FROM run r "
+                    "LEFT JOIN run_summary s "
+                    "ON s.repository = r.repository AND s.run_id = r.run_id "
+                    "WHERE r.repository=? AND r.revisit_at<=? "
+                    "ORDER BY CASE WHEN COALESCE(s.status, '') != 'completed' THEN 0 ELSE 1 END, "
+                    "r.revisit_at DESC LIMIT ?",
                     (self.repository, now(), revisit_limit),
                 )
             )
@@ -508,6 +597,7 @@ class Collector:
         remaining = self.queued(since, until) if missing else self.queued()
         return {
             "runs": len(set(runs)),
+            "skipped_unchanged": skipped_unchanged,
             "missing_remaining": len(remaining),
             "inserted_snapshots": sum(r["inserted"] for r in receipts),
             "observations": sum(r["observations"] for r in receipts),

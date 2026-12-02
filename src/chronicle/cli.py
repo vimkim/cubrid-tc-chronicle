@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import socket
 import sqlite3
 import sys
 from dataclasses import asdict
@@ -22,7 +23,7 @@ from .query import (
     StatusQuery,
     shape_coverage,
 )
-from .storage import Index
+from .storage import Index, WriterLockedError
 
 
 def default_data_dir():
@@ -33,8 +34,8 @@ def default_data_dir():
     )
 
 
-def _default_store_url() -> str | None:
-    if value := os.environ.get("TCC_STORE_URL"):
+def _read_sync_env(name: str) -> str | None:
+    if value := os.environ.get(name):
         return value
     env_file = (
         Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -48,7 +49,7 @@ def _default_store_url() -> str | None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, val = line.split("=", 1)
-        if key.strip() != "TCC_STORE_URL":
+        if key.strip() != name:
             continue
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
@@ -56,6 +57,22 @@ def _default_store_url() -> str | None:
         if val:
             return val
     return None
+
+
+def _default_store_url() -> str | None:
+    return _read_sync_env("TCC_STORE_URL")
+
+
+def _default_sync_host() -> str | None:
+    return _read_sync_env("TCC_SYNC_HOST")
+
+
+def _host_matches(allowed_host: str, current_host: str | None = None) -> bool:
+    target = allowed_host.strip().lower()
+    if not target:
+        return True
+    actual = (current_host if current_host is not None else socket.gethostname()).strip().lower()
+    return target in (actual, actual.split(".", 1)[0])
 
 
 class UsageError(Exception):
@@ -213,6 +230,21 @@ For agents:
         "--pr-metadata-only",
         action="store_true",
         help="Refresh PR details without testcase downloads. Accepts --run, no dates or suites",
+    )
+    sync.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-collect unchanged completed runs in a date window",
+    )
+    sync.add_argument(
+        "--if-locked-skip",
+        action="store_true",
+        help="Exit 0 and skip when another Chronicle writer holds the lock",
+    )
+    sync.add_argument(
+        "--only-host",
+        default=None,
+        help="Run sync-data only on this host (default: TCC_SYNC_HOST env or sync.env)",
     )
     # Keep existing collection scripts working. Installation belongs to just sync.
     commands.add_parser(
@@ -691,10 +723,48 @@ def main(argv=None):
             result.pop("bundle")
             print(json.dumps(result, indent=2))
             return 0
+        if args.command == "sync-data":
+            only_host = args.only_host or _default_sync_host()
+            if only_host and not _host_matches(only_host):
+                current_host = socket.gethostname()
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "skipped": True,
+                                "reason": "host_mismatch",
+                                "allowed_host": only_host,
+                                "current_host": current_host,
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(
+                        f"Skipped sync: host {current_host!r} does not match "
+                        f"TCC_SYNC_HOST={only_host!r}."
+                    )
+                return 0
         writable = args.command in ("sync-data", "reparse", "migrate")
         if not writable and not (args.data_dir.expanduser() / "history.sqlite3").exists():
             raise ValueError("index is not initialized; run cubrid-tcc sync-data first")
-        with Index(args.data_dir, writable=writable) as index:
+        try:
+            index_ctx = Index(args.data_dir, writable=writable)
+        except WriterLockedError:
+            if args.command == "sync-data" and args.if_locked_skip:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {"schema_version": 1, "skipped": True, "reason": "writer_locked"},
+                            indent=2,
+                        )
+                    )
+                else:
+                    print("Skipped sync: another Chronicle writer is active.")
+                return 0
+            raise
+        with index_ctx as index:
             queries = Queries(index, args.repository)
             if args.command == "sync-data":
                 if args.revisit_limit is None:
@@ -728,12 +798,16 @@ def main(argv=None):
                 if args.pr_metadata_only:
                     collected = collector.refresh_pr_metadata(run_ids=args.run)
                 else:
+                    sync_kwargs = {}
+                    if args.force:
+                        sync_kwargs["force"] = True
                     collected = collector.sync(
                         run_ids=args.run,
                         since=args.since,
                         until=args.until,
                         revisit_limit=args.revisit_limit,
                         missing=args.missing,
+                        **sync_kwargs,
                     )
                 result = {"schema_version": 1, **collected}
             elif args.command == "find":
@@ -816,8 +890,13 @@ def main(argv=None):
                 for failure in result["failures"]:
                     print(f"Run {failure['run_id']}: {failure['reason']}", file=sys.stderr)
             else:
+                skipped = (
+                    f"; {result['skipped_unchanged']} skipped unchanged"
+                    if result.get("skipped_unchanged")
+                    else ""
+                )
                 print(
-                    f"Synchronized {result['runs']} runs; "
+                    f"Synchronized {result['runs']} runs{skipped}; "
                     f"{result['inserted_snapshots']} new snapshots; "
                     f"{result['observations']} new outcomes; "
                     f"{result['partial_snapshots']} partial snapshots; "
