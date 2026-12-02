@@ -271,7 +271,7 @@ The database uses SQLite WAL. One process holds the writer lock. Queries use rea
 
 ### Query columns and migration
 
-Queries read run and discovery facts from columns, not from the GitHub JSON: `run_summary` (created and updated time, status, attempt, PR association), `run_shard` (the `shard SUITE N` jobs of each run, also named `SUITE / shard SUITE N` since 2026-11-17), `discovery_run` (the runs each complete discovery listed), and `discovery_indexed` (which discoveries are filled). The `layout` row in `meta` records version 4; upgrading to layout 4 rebuilds `run_summary` and `run_shard` from the retained run JSON. `schema_version` stays 1, so Chronicle builds without these columns still open the index and keep working.
+Queries read run and discovery facts from columns, not from the GitHub JSON: `run_summary` (created and updated time, status, attempt, PR association), `run_shard` (the `shard SUITE N` jobs of each run, also named `SUITE / shard SUITE N` since 2026-11-17), `discovery_run` (the runs each complete discovery listed), `discovery_indexed` (which discoveries are filled), and `run_queue` (missing runs pending backfill). The `layout` row in `meta` records version 5; upgrading through layout 5 rebuilds `run_summary` and `run_shard` from the retained run JSON and adds the `run_revisit` index that retires completed runs older than 48 hours to `REVISIT_SETTLED`. `schema_version` stays 1, so Chronicle builds without these columns still open the index and keep working.
 
 An index from an older build moves to this layout with one writing step that runs once:
 
